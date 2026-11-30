@@ -1,6 +1,5 @@
 # 03_metagenomics.R
-# Fits MAG-only DESeq2 contrasts and generates GTDB-based abundance heatmaps, Bray-Curtis PCoA, parent-aware genus forest plots, and annotated metagenomic supplementary tables.
-# The parent-level forest uses equally weighted fractions (3 parents per sampling location), and mapped-read abundances are not biomass-weighted.
+# Fits MAG-only DESeq2 contrasts and generates GTDB-based abundance heatmaps, Bray-Curtis PCoA, parent-aware genus forest plots, parent-blocked aggregate-size PERMANOVA/PCoA, pairwise MAG-level DESeq2 and annotated metagenomic supplementary tables.
 
 DATA_DIR <- normalizePath(Sys.getenv("AGS_DATA_DIR", unset = "."), winslash = "/", mustWork = TRUE)
 RESULTS_DIR <- file.path(DATA_DIR, "results")
@@ -1717,3 +1716,860 @@ for (ph in c("Anaerobic","Aerobic")) {
 }
 })
 
+# Aggregate-size MAG DESeq2, restricted PERMANOVA and PCoA (Table S7; Fig. S4)
+local({
+###############################################################################
+# AGS: individual MAG aggregate-size comparisons, parent-blocked
+# Anaerobic: Top separately, Bottom separately (3 matched parents each)
+# Aerobic: Top + Bottom, 6 matched parents; parent IDs include depth
+# 3 common DESeq2 Wald fits (18 contrasts); 4 directional IUTs per MAG per scope
+# 3 omnibus + 18 pairwise Bray-Curtis PERMANOVA tests, within-parent permutations
+# No genus aggregation, no CLR, no inference of absolute biomass abundance.
+###############################################################################
+
+# Repository-integrated module: run by sourcing 03_metagenomics.R.
+# The analysis runs inside one function; errors stop all downstream steps.
+# Input/output paths and table format are inherited from the repository script.
+run_aggregate_size_analysis <- function(data_dir, results_dir, table_export_format) {
+# ---------------------------- 1. SETTINGS -----------------------------------
+DATA_DIR <- data_dir
+COUNT_FILE <- file.path(DATA_DIR, "metag_otutable_GTDB_filtered_bacteria.xlsx")
+TAX_FILE   <- file.path(DATA_DIR, "metag_taxonomy_GTDB_Q1_bacteria_updated_OS_final.xlsx")
+META_FILE  <- file.path(DATA_DIR, "metag_metadata_GTDB1.xlsx")
+OUT_DIR    <- file.path(results_dir, "MAG_Aggregate_IUT_PERMANOVA")
+AUTO_INSTALL <- FALSE  # Match repository convention: install dependencies separately.
+ALPHA <- 0.05
+SEED <- 20261130L
+N_PERM <- 4999L
+MIN_COUNT <- 1L
+MIN_PRESENT <- 2L
+# EITHER: >=1 read in >=2 samples in at least one fraction (default).
+# BOTH: same threshold in at least two fractions, for sensitivity.
+# EITHER retains single-fraction MAGs, a central biological question here.
+# Choose before looking at results; use a separate OUT_DIR for sensitivity runs.
+MAG_FILTER <- "EITHER"  # or "BOTH"
+FIT_TYPE <- "parametric"
+SAVE_FITS <- FALSE
+FIGURE_DPI <- 450L
+SAVE_INDIVIDUAL_PCOA <- TRUE
+# Primary multiplicity correction; Holm is always also reported.
+IUT_ADJUST <- "BH"  # or "holm" for family-wise error control
+stopifnot(IUT_ADJUST %in% c("BH", "holm"))
+# Pool curated Competibacter labels only in genus REPORTS, matching your heatmaps.
+# Individual MAGs are always tested separately.
+POOL_COMPETIBACTER_IN_REPORTS <- TRUE
+FRACTIONS <- c("Flocs", "Small", "Medium", "Large")
+stopifnot(MAG_FILTER %in% c("BOTH", "EITHER"), MIN_PRESENT >= 1L,
+          MIN_PRESENT <= 3L, MIN_COUNT >= 1L, N_PERM >= 1L)
+
+# ---------------------------- 2. PACKAGES -----------------------------------
+cran <- c("readxl", if (table_export_format == "xlsx") "openxlsx")
+for (p in cran) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    if (!AUTO_INSTALL) stop("Missing package: ", p)
+    install.packages(p, repos = "https://cloud.r-project.org")
+  }
+  if (!requireNamespace(p, quietly = TRUE)) stop("Cannot load package: ", p)
+}
+if (!requireNamespace("DESeq2", quietly = TRUE)) {
+  if (!AUTO_INSTALL) stop("Missing Bioconductor package DESeq2")
+  if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager", repos = "https://cloud.r-project.org")
+  BiocManager::install("DESeq2", ask = FALSE, update = FALSE)
+}
+if (!requireNamespace("DESeq2", quietly = TRUE)) stop("Cannot load DESeq2")
+suppressPackageStartupMessages(library(DESeq2))
+set.seed(SEED)
+for (f in c(COUNT_FILE, TAX_FILE, META_FILE))
+  if (!file.exists(f)) stop("Missing input file: ", f)
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+log_file <- file.path(OUT_DIR, "analysis_log.txt")
+writeLines(paste("Started", Sys.time()), log_file)
+# Remove stale completion marker if this corrected script is run again.
+if (file.exists(file.path(OUT_DIR, "ANALYSIS_COMPLETE.txt")))
+  unlink(file.path(OUT_DIR, "ANALYSIS_COMPLETE.txt"))
+log_msg <- function(...) {
+  s <- paste0(..., collapse = "")
+  message(s); cat(s, "\n", file = log_file, append = TRUE)
+}
+write_csv <- function(x, stem) {
+  utils::write.csv(x, file.path(OUT_DIR, paste0(stem, ".csv")),
+                   row.names = FALSE, na = "")
+}
+read_xlsx <- function(path) as.data.frame(readxl::read_excel(path,
+  .name_repair = "minimal"), check.names = FALSE, stringsAsFactors = FALSE)
+assert_unique <- function(x, name) {
+  if (anyNA(x) || any(!nzchar(x)) || anyDuplicated(x))
+    stop("Missing, empty or duplicated ", name)
+}
+
+# ---------------------------- 3. INPUTS -------------------------------------
+ct <- read_xlsx(COUNT_FILE); tax <- read_xlsx(TAX_FILE); md <- read_xlsx(META_FILE)
+for (d in list(ct, tax, md)) assert_unique(names(d), "input column names")
+stopifnot("OTU" %in% names(ct), "OTU" %in% names(tax),
+          all(c("Sample_name", "Phase", "Layer", "Aggregate") %in% names(md)))
+ids <- trimws(as.character(ct$OTU))
+samples <- setdiff(names(ct), "OTU")
+assert_unique(ids, "MAG IDs"); assert_unique(samples, "count sample IDs")
+tax$OTU <- trimws(as.character(tax$OTU)); assert_unique(tax$OTU, "taxonomy MAG IDs")
+md$Sample_name <- trimws(as.character(md$Sample_name))
+assert_unique(md$Sample_name, "metadata sample IDs")
+if (!setequal(samples, md$Sample_name)) stop("Count and metadata sample IDs differ")
+if (!all(ids %in% tax$OTU)) stop("Some count MAG IDs are missing from taxonomy")
+X <- as.matrix(ct[, samples, drop = FALSE]); suppressWarnings(storage.mode(X) <- "double")
+if (any(!is.finite(X)) || any(X < 0) || any(X != round(X)) ||
+    any(X > .Machine$integer.max)) stop("MAG counts must be nonnegative integers")
+storage.mode(X) <- "integer"; dimnames(X) <- list(ids, samples)
+if (any(colSums(X) <= 0)) stop("A sample has zero total mapped MAG reads")
+md <- md[match(samples, md$Sample_name), , drop = FALSE]
+md$Phase <- trimws(as.character(md$Phase))
+md$Depth <- trimws(as.character(md$Layer))
+md$Aggregate <- sub("^[0-9]+_", "", trimws(as.character(md$Aggregate)))
+md$Aggregate[md$Aggregate == "Floc"] <- "Flocs"
+md$Aggregate <- factor(md$Aggregate, levels = FRACTIONS)
+# EXACT same parent-ID convention as the previous PCoA/forest R script.
+md$BucketCode <- sub("\\..*$", "", md$Sample_name)
+md$ParentID <- paste(md$Phase, md$Depth, md$BucketCode, sep = "_")
+rownames(md) <- md$Sample_name
+if (anyNA(md$Aggregate) || anyNA(md$Phase) || anyNA(md$Depth) ||
+    !all(md$Phase %in% c("Anaerobic", "Aerobic")) ||
+    !all(md$Depth %in% c("Top", "Bottom"))) stop("Unexpected phase, depth or fraction labels")
+stopifnot(ncol(X) == 48L, length(unique(md$ParentID)) == 12L,
+          all(table(md$Phase, md$Depth, md$Aggregate) == 3L),
+          all(table(md$ParentID, md$Aggregate) == 1L))
+if (nrow(X) != 2356L) warning("Expected 2356 MAGs from manuscript; input contains ", nrow(X))
+tax <- tax[match(ids, tax$OTU), , drop = FALSE]
+# Prefix all taxonomy columns so no annotation can overwrite a statistical field.
+ann <- tax[, setdiff(names(tax), "OTU"), drop = FALSE]
+names(ann) <- paste0("Tax_", names(ann)); rownames(ann) <- ids
+# Use every MAG in Bray-Curtis and relative abundance denominators, including
+# unclassified MAGs. DESeq2 filtering does NOT change this denominator.
+P <- sweep(X, 2L, colSums(X), "/")
+write_csv(data.frame(md[, c("Sample_name", "Phase", "Depth", "Aggregate",
+                          "BucketCode", "ParentID")], Total_MAG_reads = colSums(X)),
+          "00_sample_parent_audit")
+log_msg("Validated ", nrow(X), " MAGs; 48 fraction samples; 12 parents.")
+
+# ---------------------------- 4. DESIGN -------------------------------------
+scopes <- list(
+  Anaerobic_Top    = md$Phase == "Anaerobic" & md$Depth == "Top",
+  Anaerobic_Bottom = md$Phase == "Anaerobic" & md$Depth == "Bottom",
+  Aerobic_Combined = md$Phase == "Aerobic"
+)
+pairs <- combn(FRACTIONS, 2L, simplify = FALSE)
+get_cd <- function(scope, groups) {
+  z <- md[scopes[[scope]] & as.character(md$Aggregate) %in% groups,
+          c("Sample_name", "Phase", "Depth", "ParentID", "Aggregate"), drop = FALSE]
+  z$Aggregate <- factor(as.character(z$Aggregate), levels = groups)
+  z$ParentID <- factor(z$ParentID)
+  z <- z[order(z$ParentID, z$Aggregate), , drop = FALSE]
+  stopifnot(all(table(z$ParentID, z$Aggregate) == 1L),
+            nlevels(z$ParentID) == (if (scope == "Aerobic_Combined") 6L else 3L))
+  z
+}
+add_annotation <- function(d) {
+  stopifnot(all(d$MAG_ID %in% ids))
+  { a <- ann[d$MAG_ID, , drop = FALSE]; rownames(a) <- NULL; rownames(d) <- NULL; cbind(d, a) }
+}
+bh <- function(p) {
+  out <- rep(NA_real_, length(p)); i <- is.finite(p)
+  out[i] <- stats::p.adjust(p[i], method = "BH"); out
+}
+# Detection rule uses per-fraction samples, not counts pooled across parents.
+filter_mags <- function(m, cd) {
+  detected <- vapply(levels(cd$Aggregate), function(a)
+    rowSums(m[, cd$Aggregate == a, drop = FALSE] >= MIN_COUNT) >= MIN_PRESENT,
+    FUN.VALUE = logical(nrow(m)))
+  rowSums(detected) >= (if (MAG_FILTER == "BOTH") 2L else 1L)
+}
+make_dds <- function(m, cd) {
+  stopifnot(identical(colnames(m), rownames(cd)))
+  design_mat <- stats::model.matrix(~ ParentID + Aggregate, cd)
+  if (qr(design_mat)$rank != ncol(design_mat) || nrow(design_mat) <= ncol(design_mat))
+    stop("Rank-deficient or saturated DESeq2 design")
+  d <- DESeq2::DESeqDataSetFromMatrix(countData = m, colData = cd,
+                                      design = ~ ParentID + Aggregate)
+  d <- DESeq2::estimateSizeFactors(d, type = "poscounts")
+  if (any(!is.finite(sizeFactors(d))) || any(sizeFactors(d) <= 0))
+    stop("Invalid size factors after MAG filtering")
+  d
+}
+# ---------------------------- 5. DESEQ2 WALD --------------------------------
+# One common fit per scope; no LRT, no preselection of a winner, no LFC shrinkage.
+# Same size factors, dispersions and eligible MAGs for every contrast.
+base_out <- list(); size_audit <- list(); wald_out <- list()
+for (scope in names(scopes)) {
+  cd <- get_cd(scope, FRACTIONS); m <- X[, rownames(cd), drop = FALSE]
+  keep <- filter_mags(m, cd)
+  log_msg(scope, ": ", sum(keep), " / ", nrow(m), " MAGs eligible")
+  if (sum(keep) < 2L) stop(scope, ": too few eligible MAGs for DESeq2")
+  d <- make_dds(m[keep, , drop = FALSE], cd)
+  d <- DESeq2::estimateDispersions(d, fitType = FIT_TYPE, quiet = TRUE)
+  dw <- DESeq2::nbinomWaldTest(d, betaPrior = FALSE, quiet = TRUE)
+  base <- data.frame(Scope = scope, MAG_ID = ids, N_parents = nlevels(cd$ParentID),
+    Passed_prefilter = keep, Total_reads_scope = rowSums(m), stringsAsFactors = FALSE)
+  base$Detected_in_scope <- base$Total_reads_scope > 0
+  for (a in FRACTIONS) {
+    sel <- rownames(cd)[cd$Aggregate == a]
+    base[[paste0("Detected_samples_", a)]] <- rowSums(X[, sel, drop = FALSE] >= MIN_COUNT)
+  }
+  base_out[[scope]] <- base
+  size_audit[[scope]] <- data.frame(Scope = scope, cd, Size_factor = sizeFactors(d), row.names = NULL)
+  if (SAVE_FITS) saveRDS(dw, file.path(OUT_DIR, paste0(scope, "_Wald_fit.rds")))
+  for (g in pairs) {
+    key <- paste(scope, g[2], "vs", g[1], sep = "_")
+    # Unshrunk two-sided Wald results, default Cook's masking; no independent filtering.
+    r <- as.data.frame(DESeq2::results(dw, contrast = c("Aggregate", g[2], g[1]),
+      alpha = ALPHA, independentFiltering = FALSE))
+    r$Dispersion <- dispersions(dw)
+    r$LFC_CI95_low <- r$log2FoldChange - stats::qnorm(.975) * r$lfcSE
+    r$LFC_CI95_high <- r$log2FoldChange + stats::qnorm(.975) * r$lfcSE
+    out <- base
+    for (nm in names(r)) out[[nm]] <- r[[nm]][match(ids, rownames(r))]
+    out$Numerator <- g[2]; out$Denominator <- g[1]
+    out$Contrast <- paste(g[2], "vs", g[1])
+    out$Test_status <- ifelse(!out$Passed_prefilter, "Excluded_prefilter",
+      ifelse(!is.finite(out$pvalue), "No_pvalue", "Tested"))
+    wald_out[[key]] <- out
+  }
+}
+wald <- do.call(rbind, wald_out); rownames(wald) <- NULL
+wald$FDR_all_six_within_scope <- NA_real_
+for (scope in names(scopes)) {
+  i <- which(wald$Scope == scope & wald$Passed_prefilter)
+  p <- wald$pvalue[i]; p[!is.finite(p)] <- 1
+  wald$FDR_all_six_within_scope[i] <- p.adjust(p, method = "BH")
+}
+# Pairwise adjusted p-values are reported for context, not used to select the winner.
+size_factors <- do.call(rbind, size_audit); rownames(size_factors) <- NULL
+write_csv(add_annotation(wald), "01_MAG_Wald_all")
+write_csv(size_factors, "02_DESeq2_size_factors")
+
+# ---------------------------- 6. PERMANOVA ----------------------------------
+# Direct distance-based sums of squares, equivalent to the sequential
+# Aggregate term after ParentID in adonis2 for this balanced blocked design.
+# No vegan/permute method dispatch: avoids reported getType() package conflict.
+# All sample profiles sum to one, so Bray-Curtis = Manhattan distance / 2.
+# The response Gram matrix is permuted within parent; parent projection is
+# invariant under these permutations. This is also equivalent to permuting
+# residuals of the parent-only model for the aggregate term.
+bray_dist <- function(profile) {
+  stopifnot(is.matrix(profile), all(is.finite(profile)), all(profile >= 0),
+            all(abs(colSums(profile) - 1) < 1e-8))
+  stats::dist(t(profile), method = "manhattan") / 2
+}
+perm_matrix <- function(cd) {
+  blocks <- split(seq_len(nrow(cd)), cd$ParentID)
+  n <- nrow(cd); obs <- seq_len(n)
+  if (nlevels(cd$Aggregate) == 2L) {
+    flags <- as.matrix(expand.grid(rep(list(c(FALSE, TRUE)), length(blocks))))
+    z <- t(vapply(seq_len(nrow(flags)), function(k) {
+      v <- obs
+      for (j in seq_along(blocks)) if (flags[k, j]) v[blocks[[j]]] <- rev(blocks[[j]])
+      v
+    }, FUN.VALUE = integer(n)))
+    return(z[rowSums(z != matrix(obs, nrow(z), n, byrow = TRUE)) > 0L, , drop = FALSE])
+  }
+  # Uniform sampling without replacement from allowed nonidentity permutations.
+  # Each parent has exactly four samples, so there are 24^nparent allocations.
+  stopifnot(all(lengths(blocks) == 4L))
+  target <- as.integer(min(N_PERM, factorial(4)^length(blocks) - 1))
+  z <- matrix(NA_integer_, target, n)
+  seen <- new.env(hash = TRUE, parent = emptyenv())
+  assign(paste(obs, collapse = ","), TRUE, envir = seen)
+  k <- 0L
+  while (k < target) {
+    v <- obs
+    for (j in blocks) v[j] <- sample(j, length(j), replace = FALSE)
+    code <- paste(v, collapse = ",")
+    if (!exists(code, envir = seen, inherits = FALSE)) {
+      assign(code, TRUE, envir = seen)
+      k <- k + 1L; z[k, ] <- v
+    }
+  }
+  z
+}
+# Direct pseudo-F from Gower-centered squared Bray-Curtis distances.
+# H_parent projects onto the parent model (including intercept).
+# H_aggregate = H_full - H_parent projects onto the added aggregate term.
+blocked_permanova <- function(D, cd, pm) {
+  n <- nrow(cd)
+  M <- as.matrix(D)
+  stopifnot(nrow(M) == n, identical(rownames(M), rownames(cd)))
+  J <- diag(n) - matrix(1/n, n, n)
+  G <- -0.5 * J %*% (M^2) %*% J
+  G <- (G + t(G))/2
+  X0 <- stats::model.matrix(~ ParentID, data = cd)
+  X1 <- stats::model.matrix(~ ParentID + Aggregate, data = cd)
+  q0 <- qr(X0); q1 <- qr(X1)
+  stopifnot(q0$rank == ncol(X0), q1$rank == ncol(X1), q1$rank > q0$rank, q1$rank < n)
+  H0 <- tcrossprod(qr.Q(q0)); H1 <- tcrossprod(qr.Q(q1))
+  HA <- H1 - H0
+  df0 <- q0$rank - 1L; dfA <- q1$rank - q0$rank; dfE <- n - q1$rank
+  ssT <- sum(diag(G)); ss0 <- sum(H0 * G)
+  ssA <- sum(HA * G); ssE <- ssT - ss0 - ssA
+  if (!is.finite(ssT) || ssT <= 0 || !is.finite(ssE) || ssE <= 0)
+    stop("Nonpositive total or residual SS in raw Bray-Curtis PERMANOVA; inspect distances and design")
+  f_obs <- (ssA/dfA)/(ssE/dfE)
+  # Only the aggregate term is tested; parent labels never change.
+  f_perm <- vapply(seq_len(nrow(pm)), function(i) {
+    j <- pm[i, ]; ss <- sum(HA * G[j, j, drop = FALSE]); re <- ssT - ss0 - ss
+    if (!is.finite(re) || re <= 0) stop("Nonpositive residual SS in a Bray-Curtis permutation")
+    (ss/dfA)/(re/dfE)
+  }, numeric(1))
+  tol <- 1e-10 * max(1, abs(f_obs))
+  p <- (1 + sum(f_perm >= f_obs - tol))/(1 + length(f_perm))
+  a <- data.frame(Df = c(df0, dfA, dfE, n-1L),
+    SumOfSqs = c(ss0, ssA, ssE, ssT), R2 = c(ss0, ssA, ssE, ssT)/ssT,
+    F = c(NA_real_, f_obs, NA_real_, NA_real_),
+    check.names = FALSE, row.names = c("ParentID", "Aggregate", "Residual", "Total"))
+  a[["Pr(>F)"]] <- c(NA_real_, p, NA_real_, NA_real_)
+  a
+}
+perm_out <- list(); disp_out <- list(); perm_tables <- list()
+run_permanova <- function(scope, groups, omnibus = FALSE) {
+  cd <- get_cd(scope, groups)
+  key <- if (omnibus) paste0(scope, "_Omnibus") else paste(scope, groups[2], "vs", groups[1], sep = "_")
+  D <- bray_dist(P[, rownames(cd), drop = FALSE])
+  pm <- perm_matrix(cd)
+  stopifnot(nrow(pm) > 0L,
+    all(apply(pm, 1L, function(v) identical(sort(as.integer(v)), seq_len(nrow(cd))))),
+    all(apply(pm, 1L, function(v) all(cd$ParentID[v] == cd$ParentID))))
+  a <- blocked_permanova(D, cd, pm)
+  ss <- a["Aggregate", "SumOfSqs"]; residual <- a["Residual", "SumOfSqs"]
+  s <- data.frame(Scope = scope, Comparison = if (omnibus) "All_four_fractions" else paste(groups[2], "vs", groups[1]),
+    Test = if (omnibus) "Omnibus" else "Pairwise", N_parents = nlevels(cd$ParentID), N_samples = nrow(cd),
+    N_MAGs = nrow(P), Aggregate_df = a["Aggregate", "Df"], Residual_df = a["Residual", "Df"],
+    SS_aggregate = ss, SS_residual = residual, R2_total = a["Aggregate", "R2"],
+    R2_partial_given_parent = ss/(ss+residual),
+    Pseudo_F = a["Aggregate", "F"], pvalue = a["Aggregate", "Pr(>F)"],
+    Permutations_nonidentity = nrow(pm), Permutation_type = if (omnibus) "Monte_Carlo_within_parent" else "Exact_paired_swaps",
+    Min_attainable_p = if (omnibus) NA_real_ else 2/(nrow(pm)+1),
+    Monte_Carlo_p_resolution = if (omnibus) 1/(nrow(pm)+1) else NA_real_,
+    stringsAsFactors = FALSE)
+  perm_out[[key]] <<- s
+  perm_tables[[key]] <<- data.frame(Fit = key, Term = rownames(a), a, row.names = NULL, check.names = FALSE)
+  # Descriptive dispersion diagnostic, NOT a formal PERMDISP test.
+  # Square-root Bray-Curtis on normalized profiles is Euclidean. Center full
+  # positive-coordinate representation within parents, then compute distances
+  # to each fraction's centroid. Never use the two displayed PCoA axes here.
+  E <- stats::cmdscale(sqrt(D), k = nrow(cd)-1L, eig = TRUE, add = FALSE)
+  coords <- as.matrix(E$points)
+  if (!ncol(coords)) stop("No positive coordinates for dispersion diagnostic")
+  for (b in levels(cd$ParentID)) {
+    j <- which(cd$ParentID == b)
+    coords[j, ] <- sweep(coords[j, , drop = FALSE], 2L, colMeans(coords[j, , drop = FALSE]), "-")
+  }
+  dist_to_centroid <- numeric(nrow(cd))
+  for (g in groups) {
+    j <- which(cd$Aggregate == g); v <- coords[j, , drop = FALSE]
+    dist_to_centroid[j] <- sqrt(rowSums(sweep(v, 2L, colMeans(v), "-")^2))
+  }
+  disp_out[[key]] <<- data.frame(Fit = key, Scope = scope, Sample_name = rownames(cd),
+    ParentID = cd$ParentID, Depth = cd$Depth, Aggregate = cd$Aggregate,
+    Distance_to_fraction_centroid_parent_centered_sqrtBC = dist_to_centroid)
+  log_msg(key, ": PERMANOVA R2 = ", signif(s$R2_total, 4), "; p = ", signif(s$pvalue, 4))
+}
+for (scope in names(scopes)) {
+  run_permanova(scope, FRACTIONS, omnibus = TRUE)
+  for (g in pairs) run_permanova(scope, g)
+}
+perm <- do.call(rbind, perm_out); rownames(perm) <- NULL
+stopifnot(nrow(perm) == 21L, all(is.finite(perm$pvalue)))
+perm$FDR <- NA_real_
+for (scope in names(scopes)) {
+  i <- which(perm$Scope == scope & perm$Test == "Pairwise")
+  perm$FDR[i] <- bh(perm$pvalue[i])
+}
+i <- which(perm$Test == "Omnibus"); perm$FDR[i] <- bh(perm$pvalue[i])
+perm$FDR_family <- ifelse(perm$Test == "Omnibus", "Three_omnibus_scopes", "Six_pairwise_within_scope")
+all_terms <- do.call(rbind, perm_tables); rownames(all_terms) <- NULL
+disp <- do.call(rbind, disp_out); rownames(disp) <- NULL
+disp_summary <- do.call(rbind, lapply(split(disp, interaction(disp$Fit, disp$Aggregate, drop = TRUE)), function(z) {
+  v <- z$Distance_to_fraction_centroid_parent_centered_sqrtBC
+  data.frame(Fit = z$Fit[1], Scope = z$Scope[1], Aggregate = as.character(z$Aggregate[1]),
+             N_parents = length(v), Mean_distance = mean(v), SD_distance = stats::sd(v))
+})); rownames(disp_summary) <- NULL
+write_csv(perm, "07_PERMANOVA_summary")
+write_csv(all_terms, "08_PERMANOVA_all_terms")
+write_csv(disp_summary, "09_Dispersion_descriptive")
+write_csv(disp, "10_Dispersion_sample_distances")
+
+# ---------------------------- 7a. TAXONOMIC ANNOTATION -----------------------
+stopifnot(all(c("Genus", "Genus_old") %in% names(tax)))
+old <- trimws(as.character(tax$Genus_old)); curated <- trimws(as.character(tax$Genus))
+assigned <- !is.na(old) & grepl("^g__[^[:space:]]+", old) &
+  !(tolower(old) %in% c("g__na", "g__n/a", "g__unknown", "g__unclassified")) &
+  !is.na(curated) & nzchar(curated) &
+  !(tolower(curated) %in% c("na", "n/a", "unknown", "unclassified")) & !(curated %in% ids)
+if (!any(assigned)) stop("No valid genus classifications")
+by_old <- split(curated[assigned], old[assigned])
+if (any(vapply(by_old, function(z) length(unique(z)) != 1L, logical(1))))
+  stop("An original GTDB genus maps to multiple curated labels")
+by_cur <- split(old[assigned], curated[assigned])
+collisions <- names(by_cur)[vapply(by_cur, function(z) length(unique(z)) > 1L, logical(1))]
+strict_genus <- rep(NA_character_, length(ids))
+strict_genus[assigned] <- ifelse(curated[assigned] %in% collisions,
+  paste0(curated[assigned], " [GTDB:", sub("^g__", "", old[assigned]), "]"), curated[assigned])
+report_genus <- strict_genus
+if (POOL_COMPETIBACTER_IN_REPORTS) report_genus[assigned & curated == "Ca. Competibacter"] <- "Ca. Competibacter"
+functional <- rep("Other", length(ids))
+functional[curated %in% c("Nitrosomonas")] <- "AOB"
+functional[curated %in% c("Nitrospira", "Nitrotoga")] <- "NOB"
+functional[curated %in% c("Ca. Phosphoribacter", "Ca. Accumulibacter", "Tetrasphaera", "Ca. Lutibacillus", "Phycicoccus", "Azonexus")] <- "PAO"
+functional[curated %in% c("Ca. Competibacter", "Ca. Contendobacter", "Ca. Defluviicoccus", "Micropruina", "Propionivibrio", "Propionicimonas")] <- "GAO"
+functional[!assigned] <- "Unclassified"
+map <- data.frame(MAG_ID = ids, GTDB_genus = old, Curated_genus = curated,
+  Genus_strict = strict_genus, Genus_report = report_genus, Function = functional,
+  Genus_assigned = assigned, stringsAsFactors = FALSE)
+write_csv(map, "12_MAG_genus_mapping")
+
+# ---------------------------- 7. DIRECTIONAL IUT -----------------------------
+# For candidate a: H0 = at least one LFC(a vs b) <= 0; H1 = all three > 0.
+# p_IUT = max of the three one-sided Wald p-values (no independence assumption
+# among the three constituent tests). Correct across ALL eligible MAG x 4
+# candidates within each scope, NOT just positive candidates or winners.
+# Missing component tests are conservatively represented by p=1 for adjustment.
+# No relative-abundance ranking or LRT gate is used.
+winners <- list(); candidates <- list()
+for (scope in names(scopes)) {
+  z <- base_out[[scope]]
+  w <- wald[wald$Scope == scope, , drop = FALSE]
+  stopifnot(identical(z$MAG_ID, ids))
+  cand_scope <- list()
+  for (a in FRACTIONS) {
+    others <- setdiff(FRACTIONS, a)
+    L <- p <- matrix(NA_real_, nrow(z), 3L, dimnames = list(ids, others))
+    for (b in others) {
+      j <- which((w$Numerator == a & w$Denominator == b) | (w$Numerator == b & w$Denominator == a))
+      d <- w[j, , drop = FALSE]; d <- d[match(ids, d$MAG_ID), , drop = FALSE]
+      stopifnot(identical(d$MAG_ID, ids))
+      L[, b] <- ifelse(d$Numerator == a, 1, -1) * d$log2FoldChange
+      # Directional conversion of the unshrunk two-sided Wald p-value.
+      p[, b] <- ifelse(L[, b] > 0, d$pvalue/2,
+                      ifelse(L[, b] < 0, 1-d$pvalue/2, 0.5))
+      p[!is.finite(d$pvalue), b] <- NA_real_
+    }
+    complete <- rowSums(is.finite(p) & is.finite(L)) == 3L
+    pp <- min_lfc <- rep(NA_real_, nrow(z))
+    if (any(complete)) {
+      pp[complete] <- apply(p[complete, , drop = FALSE], 1L, max)
+      min_lfc[complete] <- apply(L[complete, , drop = FALSE], 1L, min)
+    }
+    ca <- data.frame(Scope = scope, MAG_ID = ids, Candidate = a,
+      Eligible = z$Passed_prefilter, All_three_testable = complete,
+      Min_log2FC_vs_other_three = min_lfc, IUT_pvalue = pp,
+      stringsAsFactors = FALSE)
+    for (k in seq_along(others)) {
+      ca[[paste0("Comparator_", k)]] <- others[k]
+      ca[[paste0("Log2FC_", k)]] <- L[, k]
+      ca[[paste0("One_sided_p_", k)]] <- p[, k]
+    }
+    cand_scope[[a]] <- ca
+  }
+  ca <- do.call(rbind, cand_scope); rownames(ca) <- NULL
+  ca$IUT_FDR <- ca$IUT_Holm <- NA_real_
+  i <- which(ca$Eligible)
+  tmp <- ca$IUT_pvalue[i]; tmp[!is.finite(tmp)] <- 1
+  ca$IUT_FDR[i] <- p.adjust(tmp, method = "BH")
+  ca$IUT_Holm[i] <- p.adjust(tmp, method = "holm")
+  ca$IUT_adjusted_primary <- if (IUT_ADJUST == "BH") ca$IUT_FDR else ca$IUT_Holm
+  ca$Supported_all_three <- ca$Eligible & ca$All_three_testable &
+    !is.na(ca$IUT_adjusted_primary) & ca$IUT_adjusted_primary < ALPHA &
+    !is.na(ca$Min_log2FC_vs_other_three) & ca$Min_log2FC_vs_other_three > 0
+  supp <- ca[ca$Supported_all_three, , drop = FALSE]
+  if (anyDuplicated(supp$MAG_ID)) stop("Multiple supported fractions for one MAG")
+  idx <- match(ids, supp$MAG_ID)
+  z$DESeq2_supported_fraction <- supp$Candidate[idx]
+  z$Winner_min_log2FC <- supp$Min_log2FC_vs_other_three[idx]
+  z$Winner_IUT_pvalue <- supp$IUT_pvalue[idx]
+  z$Winner_IUT_FDR <- supp$IUT_FDR[idx]
+  z$Winner_IUT_Holm <- supp$IUT_Holm[idx]
+  z$Winner_adjusted_primary <- supp$IUT_adjusted_primary[idx]
+  tested <- tapply(ca$All_three_testable, ca$MAG_ID, any)
+  z$Any_candidate_testable <- as.logical(tested[ids])
+  z$Status <- ifelse(!z$Detected_in_scope, "Not_detected",
+    ifelse(!z$Passed_prefilter, "Excluded_prefilter",
+    ifelse(!z$Any_candidate_testable, "No_complete_directional_test",
+    ifelse(is.na(z$DESeq2_supported_fraction), "No_supported_fraction", "Supported"))))
+  z$Genus_strict <- strict_genus; z$Genus_report <- report_genus; z$Function <- functional
+  winners[[scope]] <- z; candidates[[scope]] <- ca
+  log_msg(scope, ": ", nrow(supp), " MAGs with a supported fraction (", IUT_ADJUST, ")")
+}
+mag_dist <- do.call(rbind, winners); rownames(mag_dist) <- NULL
+candidate_tests <- do.call(rbind, candidates); rownames(candidate_tests) <- NULL
+mag_supported <- mag_dist[mag_dist$Status == "Supported", , drop = FALSE]
+write_csv(add_annotation(mag_dist), "13_MAG_directional_assignments_all")
+write_csv(add_annotation(candidate_tests), "14_MAG_directional_IUT_all")
+write_csv(add_annotation(mag_supported), "15_MAG_directional_supported")
+
+# Genus-level counts are descriptive summaries of statistically tested MAGs.
+# Denominator is all detected MAGs of that genus in this scope, not just winners.
+# Also report eligible and testable denominators to expose power/filtering.
+summarize_genus <- function(key) {
+  d <- mag_dist[!is.na(mag_dist[[key]]), , drop = FALSE]
+  blocks <- split(d, interaction(d$Scope, d[[key]], drop = TRUE, lex.order = TRUE))
+  o <- do.call(rbind, lapply(blocks, function(v) {
+    n <- sum(v$Detected_in_scope); nt <- nrow(v)
+    ne <- sum(v$Passed_prefilter); ntest <- sum(v$Any_candidate_testable)
+    ds <- vapply(FRACTIONS, function(a) sum(v$DESeq2_supported_fraction == a, na.rm = TRUE), integer(1))
+    stopifnot(sum(ds) <= n, sum(ds) <= ne, sum(ds) <= ntest)
+    o <- data.frame(Scope = v$Scope[1], Genus = v[[key]][1], Function = v$Function[1],
+      N_MAGs_total = nt, N_MAGs_detected = n, N_MAGs_not_detected = nt-n,
+      N_MAGs_eligible = ne, N_MAGs_testable = ntest, N_MAGs_supported = sum(ds),
+      N_MAGs_detected_without_supported_fraction = n-sum(ds), stringsAsFactors = FALSE)
+    for (a in FRACTIONS) {
+      o[[paste0("N_supported_", a)]] <- ds[[a]]
+      o[[paste0("Pct_detected_supported_", a)]] <- if (n) 100*ds[[a]]/n else NA_real_
+      o[[paste0("Pct_testable_supported_", a)]] <- if (ntest) 100*ds[[a]]/ntest else NA_real_
+    }
+    o$Most_frequent_supported_fraction <- if (!sum(ds)) NA_character_ else paste(names(ds)[ds == max(ds)], collapse = "; ")
+    o$Summary <- if (!n) "No MAG detected" else if (!sum(ds)) paste0("0/", n, " detected MAGs with supported fraction") else
+      paste0(max(ds), "/", n, " detected MAGs supported in ", o$Most_frequent_supported_fraction,
+        " (", ne, " eligible; ", ntest, " testable; ", sum(ds), " supported overall)")
+    o
+  }))
+  rownames(o) <- NULL
+  o[order(match(o$Scope, names(scopes)), o$Genus), , drop = FALSE]
+}
+genus_summary <- summarize_genus("Genus_report")
+genus_strict_summary <- summarize_genus("Genus_strict")
+write_csv(genus_summary, "16_Genus_MAG_IUT_heatmap_groups")
+write_csv(genus_strict_summary, "17_Genus_MAG_IUT_strict_GTDB")
+long <- do.call(rbind, lapply(FRACTIONS, function(a) {
+  data.frame(genus_summary[, c("Scope", "Genus", "Function", "N_MAGs_total", "N_MAGs_detected", "N_MAGs_eligible", "N_MAGs_testable")],
+    Aggregate = a, N_supported = genus_summary[[paste0("N_supported_", a)]],
+    Pct_supported = genus_summary[[paste0("Pct_detected_supported_", a)]])
+}))
+rownames(long) <- NULL
+write_csv(long, "18_Genus_MAG_IUT_long")
+coverage <- do.call(rbind, lapply(winners, function(v) data.frame(Scope = v$Scope[1],
+  N_MAGs = nrow(v), N_detected = sum(v$Detected_in_scope), N_eligible = sum(v$Passed_prefilter),
+  N_testable = sum(v$Any_candidate_testable), N_supported = sum(v$Status == "Supported"),
+  N_genus_assigned = sum(!is.na(v$Genus_report)),
+  N_detected_genus_assigned = sum(v$Detected_in_scope & !is.na(v$Genus_report)),
+  N_supported_genus_assigned = sum(v$Status == "Supported" & !is.na(v$Genus_report)))))
+write_csv(coverage, "19_MAG_IUT_coverage")
+
+
+# PCoA coordinates used by base-R graphics; no ggplot2, ggtext or patchwork.
+pcoa_scores <- list()
+for (sc in names(scopes)) {
+  cd <- get_cd(sc, FRACTIONS)
+  D <- bray_dist(P[, rownames(cd), drop = FALSE])
+  e <- stats::cmdscale(D, k = 2L, eig = TRUE, add = FALSE)
+  if (ncol(e$points) < 2L) {
+    stop("PCoA has fewer than two positive axes: ", sc)
+  }
+  pct <- 100*e$eig[1:2]/sum(e$eig[e$eig > 0])
+  pcoa_scores[[sc]] <- data.frame(cd, PC1 = e$points[,1], PC2 = e$points[,2],
+    Scope = sc, PC1_pct = pct[1], PC2_pct = pct[2], row.names = NULL)
+}
+if (length(pcoa_scores)) write_csv(do.call(rbind, pcoa_scores), "21_PCoA_scores")
+
+# ---------------------------- SUPPLEMENTARY EXCEL ---------------------------
+# One readable main sheet; full statistical evidence on separate sheets.
+make_overview <- function(d) {
+  d <- d[d$N_MAGs_detected > 0, , drop = FALSE]
+  d <- d[order(match(d$Scope, c("Anaerobic_Top", "Anaerobic_Bottom", "Aerobic_Combined")),
+               d$Genus), , drop = FALSE]
+  out <- data.frame(Sampling_group = unname(c(Anaerobic_Top = "Anaerobic Top (4.5 m)",
+    Anaerobic_Bottom = "Anaerobic Bottom (0.5 m)", Aerobic_Combined = "Aerobic Top + Bottom")[d$Scope]),
+    Genus = d$Genus, Putative_function = d$Function,
+    Detected_MAGs = d$N_MAGs_detected, Eligible_MAGs = d$N_MAGs_eligible,
+    Testable_MAGs = d$N_MAGs_testable, Supported_MAGs = d$N_MAGs_supported,
+    stringsAsFactors = FALSE, check.names = FALSE)
+  for (a in c("Flocs", "Small", "Medium", "Large")) {
+    label <- if (a == "Flocs") a else paste(a, "granules")
+    out[[paste0(label, " (n/N)")]] <- paste0(d[[paste0("N_supported_", a)]], "/", d$N_MAGs_detected)
+  }
+  out$Detected_without_supported_fraction <- d$N_MAGs_detected - d$N_MAGs_supported
+  rownames(out) <- NULL
+  out
+}
+export_workbook <- function(sheets, path) {
+  wb <- openxlsx::createWorkbook()
+  openxlsx::modifyBaseFont(wb, fontSize = 11, fontName = "Times New Roman")
+  hdr <- openxlsx::createStyle(textDecoration = "bold", fgFill = "#E9EDF1", wrapText = TRUE,
+                               border = "Bottom", borderColour = "#A4A4A4")
+  for (nm in names(sheets)) {
+    d <- sheets[[nm]]
+    stopifnot(is.data.frame(d), ncol(d) > 0L)
+    if (nrow(d) + 1L > 1048576L) stop("Excel row limit exceeded: ", nm)
+    openxlsx::addWorksheet(wb, nm, gridLines = FALSE)
+    openxlsx::writeData(wb, nm, d, withFilter = nrow(d) > 0L, keepNA = FALSE)
+    openxlsx::addStyle(wb, nm, hdr, rows = 1L, cols = seq_len(ncol(d)), gridExpand = TRUE)
+    openxlsx::freezePane(wb, nm, firstRow = TRUE)
+    openxlsx::setColWidths(wb, nm, cols = seq_len(ncol(d)), widths = pmin(36, pmax(15, nchar(names(d))+2)))
+    openxlsx::setRowHeights(wb, nm, rows = 1L, heights = 34)
+    if (nm == "Genus_overview") openxlsx::setColWidths(wb, nm, cols = 1:2, widths = c(29, 34))
+    if (nm == "Notes") openxlsx::setColWidths(wb, nm, cols = 2L, widths = 110)
+    if (nm == "MAG_Wald") {
+      openxlsx::setRowHeights(wb, nm, rows = 1L, heights = 60)
+      openxlsx::setColWidths(wb, nm, cols = 1:2, widths = c(25, 32))
+      pcols <- match(c("Unadjusted two-sided Wald p-value",
+        "BH-adjusted p-value (within contrast)",
+        "BH-adjusted p-value (all six contrasts within sampling group)"), names(d))
+      if (nrow(d) > 0L) openxlsx::addStyle(wb, nm,
+        openxlsx::createStyle(numFmt = "0.000E+00"), rows = 2:(nrow(d)+1L),
+        cols = pcols, gridExpand = TRUE, stack = TRUE)
+    }
+    if (nm == "MAG_Wald_column_definitions") {
+      openxlsx::setColWidths(wb, nm, cols = 1:3, widths = c(36, 58, 110))
+      openxlsx::setRowHeights(wb, nm, rows = 2:(nrow(d)+1L), heights = 43)
+      openxlsx::addStyle(wb, nm, openxlsx::createStyle(wrapText = TRUE, valign = "center"),
+        rows = 2:(nrow(d)+1L), cols = 1:3, gridExpand = TRUE, stack = TRUE)
+    }
+  }
+  openxlsx::saveWorkbook(wb, path, overwrite = TRUE)
+  stopifnot(file.exists(path), file.info(path)$size > 0)
+}
+notes <- data.frame(Topic = c("Design", "Unit", "Detection", "Filter", "Wald model", "Pairwise tests", "Joint hypothesis", "Multiplicity", "Winner", "Denominator", "Genus mapping", "PERMANOVA", "Pairwise p resolution", "PERMANOVA multiplicity", "Dispersion", "PCoA", "Scope"),
+ Description = c(
+ "Anaerobic Top and Bottom separately (3 matched parents each); aerobic combined (6 matched parents). Four fractions per parent; counts not pooled.",
+ "Individual MAG count models; genus summaries count MAGs, not biological replicates. No genus-level differential abundance test.",
+ "Detected = at least one mapped read in scope; eligibility and complete directional tests are separate.",
+ paste0(MAG_FILTER, ": >=", MIN_COUNT, " reads in >=", MIN_PRESENT, " samples in ", if (MAG_FILTER == "EITHER") "at least one fraction." else "at least two fractions."),
+ "One common model ~ ParentID + Aggregate per scope, poscounts size factors, shared dispersions; unshrunk Wald contrasts; default Cook's filtering, no independent filtering or count replacement.",
+ "Six two-sided contrasts per scope, positive LFC means numerator higher. Wald 95% CI is approximate. padj is per contrast; FDR_all_six_within_scope is across all six contrasts and eligible MAGs (missing p=1). Neither is the winner criterion.",
+ "For each of four candidate fractions, IUT p = maximum of the three one-sided Wald p-values for candidate > each other fraction. This tests the conjunction, not a largest arbitrary pairwise LFC.",
+ paste0("All eligible MAG x four candidate hypotheses within a scope are corrected together, with missing component tests set to p=1 for adjustment. Primary = ", IUT_ADJUST, "; both BH and Holm supplied. BH uses usual independence/positive dependence conditions; Holm controls family-wise error without those conditions."),
+ "Winner requires all three finite positive LFCs and primary adjusted IUT p < alpha. No relative-mean ranking or LRT gate. Unassigned does not imply equal abundance.",
+ "Table n/N = supported MAGs / all detected MAGs of that genus in the scope. N includes filtered/untestable MAGs. Eligible and testable counts also reported; percentages can sum to less than 100%.",
+ "Valid GTDB genus assignment; curated labels kept distinct on collision except explicit Competibacter pooling to match heatmaps. Strict GTDB version exported. Unclassified MAGs retained in community distances.",
+ "Bray-Curtis on all MAG sample-relative read profiles; direct Gower-centered pseudo-F for ParentID + Aggregate, permutations restricted within each parent. R2_total = size SS / total SS; partial R2 = size SS / (size SS + residual SS). Parent term is not tested.",
+ "Exact paired swaps: symmetric pseudo-F minimum p=0.25 (3 parents), 0.03125 (6 parents). Omnibus uses up to 4999 restricted random nonidentity permutations; Monte Carlo grid resolution is 1/(B+1), not an exact permutation minimum.",
+ "BH over six pairwise PERMANOVA tests per scope; separate BH across three omnibus tests. Raw and adjusted p-values are reported.",
+ "Descriptive parent-centered sqrt-Bray-Curtis distances to fraction centroids; not a formal PERMDISP test. Dispersion differences may contribute to PERMANOVA results.",
+ "Separate PCoA per scope, positive-eigenvalue percentages; PERMANOVA uses complete distances, not plotted axes.",
+ "One reactor and cycle; aerobic combined estimates common within-parent size association, not depth equivalence. No interaction test or absolute abundance inference."), stringsAsFactors = FALSE)
+
+
+write_csv(notes, "22_analysis_notes")
+overview <- make_overview(genus_summary)
+write_csv(overview, "23_Genus_overview")
+# Publication-facing table: rename columns only; retain all values and rows.
+# Raw 01_MAG_Wald_all.csv remains unchanged for reproducible analysis.
+wald_header_map <- c(
+  Scope = "Sampling group",
+  MAG_ID = "MAG identifier",
+  N_parents = "Number of parent samples",
+  Passed_prefilter = "Passed MAG count prefilter",
+  Total_reads_scope = "Total mapped reads in sampling group",
+  Detected_in_scope = "MAG detected in sampling group",
+  Detected_samples_Flocs = "Floc samples meeting minimum read count",
+  Detected_samples_Small = "Small-granule samples meeting minimum read count",
+  Detected_samples_Medium = "Medium-granule samples meeting minimum read count",
+  Detected_samples_Large = "Large-granule samples meeting minimum read count",
+  baseMean = "Mean DESeq2-normalized read count (all fractions)",
+  log2FoldChange = "Log2 fold change (numerator / denominator)",
+  lfcSE = "Standard error of log2 fold change",
+  stat = "Wald test statistic (z)",
+  pvalue = "Unadjusted two-sided Wald p-value",
+  padj = "BH-adjusted p-value (within contrast)",
+  Dispersion = "Negative binomial dispersion estimate",
+  LFC_CI95_low = "Log2 fold change: 95% CI lower bound",
+  LFC_CI95_high = "Log2 fold change: 95% CI upper bound",
+  Numerator = "Numerator aggregate-size fraction",
+  Denominator = "Denominator aggregate-size fraction",
+  Contrast = "Pairwise aggregate-size contrast",
+  Test_status = "Wald test status",
+  FDR_all_six_within_scope = "BH-adjusted p-value (all six contrasts within sampling group)",
+  Tax_Kingdom = "GTDB domain",
+  Tax_Phylum = "GTDB phylum",
+  Tax_Class = "GTDB class",
+  Tax_Order = "GTDB order",
+  Tax_Family = "GTDB family",
+  Tax_Genus_old = "Original GTDB genus assignment",
+  Tax_Species = "GTDB species",
+  Tax_MIMAG = "MIMAG quality category",
+  Tax_Genus = "Curated genus or taxon label"
+)
+wald_column_dictionary <- data.frame(
+  `Original column` = c("Scope", "MAG_ID", "N_parents", "Passed_prefilter", "Total_reads_scope", "Detected_in_scope", "Detected_samples_Flocs", "Detected_samples_Small", "Detected_samples_Medium", "Detected_samples_Large", "baseMean", "log2FoldChange", "lfcSE", "stat", "pvalue", "padj", "Dispersion", "LFC_CI95_low", "LFC_CI95_high", "Numerator", "Denominator", "Contrast", "Test_status", "FDR_all_six_within_scope", "Tax_Kingdom", "Tax_Phylum", "Tax_Class", "Tax_Order", "Tax_Family", "Tax_Genus_old", "Tax_Species", "Tax_MIMAG", "Tax_Genus"),
+  `Supplementary table column` = unname(wald_header_map),
+  Definition = c(
+    "Anaerobic_Top = 70 min, Top (4.5 m); Anaerobic_Bottom = 70 min, Bottom (0.5 m); Aerobic_Combined = 140 min, both depths.",
+    "Unique metagenome-assembled genome identifier.",
+    "Number of independently collected parent samples in the sampling group; all four fractions originate from each parent (3 anaerobic; 6 aerobic).",
+    "TRUE if the MAG passed the configured count filter in this sampling group; by default at least one read in at least two samples of at least one fraction.",
+    "Sum of raw mapped reads for this MAG across all four fractions and all parent samples in the sampling group.",
+    "TRUE if total mapped reads in the sampling group exceed zero.",
+    "Number of floc samples with raw count at least MIN_COUNT (default 1).",
+    "Number of small-granule samples with raw count at least MIN_COUNT (default 1).",
+    "Number of medium-granule samples with raw count at least MIN_COUNT (default 1).",
+    "Number of large-granule samples with raw count at least MIN_COUNT (default 1).",
+    "Mean size-factor-normalized MAG read count across all samples in the sampling group, not only the two contrasted fractions.",
+    "Unshrunk parent-adjusted log2 fold change in expected normalized MAG read abundance; positive indicates higher abundance in numerator, negative in denominator.",
+    "Model-based standard error of the unshrunk log2 fold change estimate.",
+    "Signed Wald statistic for the null hypothesis of zero log2 fold change.",
+    "Two-sided Wald p-value for the null hypothesis of zero log2 fold change; missing if excluded or not returned by DESeq2.",
+    "DESeq2 Benjamini-Hochberg adjusted p-value within one pairwise contrast and sampling group; independent filtering disabled.",
+    "MAG-specific fitted dispersion parameter used in the common DESeq2 model for the sampling group.",
+    "Approximate unadjusted Wald confidence interval lower bound, estimate minus 1.96 times standard error; not multiplicity-adjusted.",
+    "Approximate unadjusted Wald confidence interval upper bound, estimate plus 1.96 times standard error; not multiplicity-adjusted.",
+    "First fraction in log2 fold change; Small, Medium and Large denote granule-size fractions.",
+    "Reference fraction in log2 fold change.",
+    "Numerator versus denominator; six contrasts per sampling group, fitted using one common parent-blocked model.",
+    "Tested = finite raw p-value; Excluded_prefilter = MAG did not pass the count filter; No_pvalue = eligible but no finite Wald p-value.",
+    "Benjamini-Hochberg adjustment across all eligible MAG-by-contrast hypotheses in the sampling group; missing eligible raw p-values enter correction as 1. Use only tested rows with finite raw p-values for inference. Primary for joint interpretation of pairwise contrasts.",
+    "Original taxonomy field (called Kingdom in input); d__ denotes domain.",
+    "Original taxonomic phylum assignment.",
+    "Original taxonomic class assignment.",
+    "Original taxonomic order assignment.",
+    "Original taxonomic family assignment.",
+    "Original genus annotation; may contain a higher-rank or placeholder identifier when genus is unresolved.",
+    "Original species annotation; unresolved assignments may be missing.",
+    "Quality category reported in the input taxonomy table (HQ, MQ, LQ).",
+    "Curated reporting label supplied in taxonomy; may be a MAG identifier for unresolved genera. Not a genus-level statistical test."
+  ), check.names = FALSE, stringsAsFactors = FALSE)
+format_wald_for_supplement <- function(d) {
+  stopifnot(all(names(wald_header_map) %in% names(d)))
+  i <- match(names(d), names(wald_header_map))
+  known <- !is.na(i)
+  names(d)[known] <- unname(wald_header_map[i[known]])
+  stopifnot(!anyDuplicated(names(d)))
+  d
+}
+wald_publication <- format_wald_for_supplement(add_annotation(wald))
+write_csv(wald_publication, "24_MAG_Wald_publication")
+# Manuscript Table S7 (publication-ready, same rows and values).
+write_csv(wald_publication, "Table_S7_MAG_Aggregate_Pairwise_DESeq2")
+write_csv(wald_column_dictionary, "25_MAG_Wald_column_definitions")
+
+sheets <- list(Genus_overview = overview, PERMANOVA = perm, Notes = notes,
+  Genus_details = genus_summary, Genus_strict_GTDB = genus_strict_summary,
+  Genus_by_fraction = long, MAG_assignments = add_annotation(mag_dist),
+  MAG_supported = add_annotation(mag_supported), MAG_directional_IUT = add_annotation(candidate_tests),
+  MAG_Wald = wald_publication, MAG_Wald_column_definitions = wald_column_dictionary,
+  PERMANOVA_terms = all_terms,
+  Dispersion_descriptive = disp_summary, Dispersion_samples = disp, Coverage = coverage,
+  Genus_mapping = map, Size_factors = size_factors,
+  Sample_parent_audit = md[, c("Sample_name", "Phase", "Depth", "Aggregate", "ParentID")])
+if (length(pcoa_scores)) sheets$PCoA_scores <- do.call(rbind, pcoa_scores)
+# All machine-readable CSVs are always saved. Honour the repository's
+# AGS_TABLE_EXPORT_FORMAT setting for Excel output.
+if (table_export_format == "xlsx") {
+  export_workbook(sheets, file.path(OUT_DIR, "MAG_Aggregate_IUT_PERMANOVA_Supplementary.xlsx"))
+  export_workbook(list(MAG_Wald = wald_publication,
+                       MAG_Wald_column_definitions = wald_column_dictionary),
+                  file.path(OUT_DIR, "Table_S7_MAG_Aggregate_Pairwise_DESeq2.xlsx"))
+}
+capture.output(utils::sessionInfo(), file = file.path(OUT_DIR, "R_sessionInfo.txt"))
+# ---------------------------- PCoA FIGURES (BASE R) -------------------------
+# No ggplot2, ggtext, patchwork, S7 or vegan required for graphics.
+# Excel is already saved before graphics are attempted.
+FIG_DIR <- file.path(OUT_DIR, "PCoA_figures")
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+AGG_COLS <- c(Flocs = "#4B8CFF", Small = "#00A835", Medium = "#E53E3E", Large = "#FF8C00")
+AGG_FULL <- c(Flocs = "Flocs", Small = "Small granules", Medium = "Medium granules", Large = "Large granules")
+DEPTH_PCH <- c(Top = 16L, Bottom = 17L)
+SCOPE_LABELS <- c(Anaerobic_Top = "Anaerobic Top (4.5 m)",
+                  Anaerobic_Bottom = "Anaerobic Bottom (0.5 m)",
+                  Aerobic_Combined = "Aerobic Top + Bottom")
+
+# Match the existing PCoA color/shape convention, with 18-pt axis titles and
+# 16-pt tick labels (device pointsize = 12). Separate axes in each panel.
+# R2 shown is the fraction term's share of total SS, not partial R2.
+draw_pcoa <- function(scope_names, font_family) {
+  k <- length(scope_names)
+  graphics::layout(matrix(seq_len(k+1L), nrow = 1L), widths = c(rep(5.8, k), 3.0))
+  for (sc in scope_names) {
+    d <- pcoa_scores[[sc]]
+    st <- perm[perm$Scope == sc & perm$Test == "Omnibus", , drop = FALSE]
+    stopifnot(nrow(st) == 1L, nrow(d) == (if (sc == "Aerobic_Combined") 24L else 12L))
+    graphics::par(family = font_family, mar = c(4.8, 5.2, 3.45, 1.4),
+                  mgp = c(3.25, .85, 0), tcl = -.28, las = 1,
+                  cex = 1, cex.axis = 16/12, cex.lab = 18/12, font.lab = 2, font.axis = 2)
+    graphics::plot(d$PC1, d$PC2, type = "n", xlab = "", ylab = "", axes = FALSE,
+                   xaxs = "r", yaxs = "r")
+    graphics::axis(1, cex.axis = 16/12, font = 2)
+    graphics::axis(2, cex.axis = 16/12, font = 2, las = 1)
+    graphics::box(lwd = 1)
+    graphics::title(xlab = sprintf("PCoA 1 (%.1f%%)", d$PC1_pct[1]),
+                    ylab = sprintf("PCoA 2 (%.1f%%)", d$PC2_pct[1]),
+                    cex.lab = 18/12, font.lab = 2)
+    graphics::points(d$PC1, d$PC2, col = unname(AGG_COLS[as.character(d$Aggregate)]),
+                     pch = unname(DEPTH_PCH[as.character(d$Depth)]), cex = 1.65)
+    # Panel identifiers only; sampling-group names are explained in the caption.
+    p_label <- format.pval(st$pvalue, digits = 3, eps = 0.0001)
+    graphics::mtext(bquote("Aggregate PERMANOVA: " ~ R^2 == .(sprintf("%.3f", st$R2_total)) * "; " ~ p == .(p_label)),
+                    side = 3, line = .85, cex = 12/12, font = 2)
+    tag <- paste0("(", LETTERS[match(sc, names(scopes))], ")")
+    graphics::mtext(tag, side = 3, line = 2.35, adj = 0, font = 2, cex = 18/12)
+  }
+  graphics::par(family = font_family, mar = c(0,0,0,0), cex = 1)
+  graphics::plot.new()
+  # One shared right-hand legend, with a dedicated panel to prevent overlap.
+  graphics::plot.window(xlim = c(0, 1), ylim = c(0, 1), xaxs = "i", yaxs = "i")
+  graphics::text(.055, .82, "Aggregate size:", adj = c(0, .5), font = 2, cex = 17/12)
+  graphics::legend(.035, .77, legend = unname(AGG_FULL), col = unname(AGG_COLS),
+    pch = 16, xjust = 0, yjust = 1, bty = "n", cex = 15/12,
+    pt.cex = 1.4, x.intersp = .65, y.intersp = .92)
+  graphics::text(.055, .43, "Reactor depths:", adj = c(0, .5), font = 2, cex = 17/12)
+  graphics::legend(.035, .38, legend = c("Top (4.5 m)", "Bottom (0.5 m)"),
+    col = "black", pch = c(16,17), xjust = 0, yjust = 1, bty = "n",
+    cex = 15/12, pt.cex = 1.4, x.intersp = .65, y.intersp = .92)
+}
+
+save_pcoa_device <- function(path, scope_names, format) {
+  w <- 5.8 * length(scope_names) + 3.0; h <- 5.6
+  font <- "Times New Roman"
+  if (format == "png") {
+    if (capabilities("cairo")) {
+      grDevices::png(path, width = w, height = h, units = "in", res = FIGURE_DPI,
+                     pointsize = 12, type = "cairo", bg = "white")
+    } else if (.Platform$OS.type == "windows") {
+      grDevices::windowsFonts(AGS_TNR = grDevices::windowsFont("Times New Roman"))
+      font <- "AGS_TNR"
+      grDevices::png(path, width = w, height = h, units = "in", res = FIGURE_DPI,
+                     pointsize = 12, type = "windows", bg = "white")
+    } else {
+      font <- "serif"
+      grDevices::png(path, width = w, height = h, units = "in", res = FIGURE_DPI,
+                     pointsize = 12, bg = "white")
+      warning("Cairo unavailable; PNG uses generic serif font.")
+    }
+  } else if (format == "pdf") {
+    if (capabilities("cairo")) {
+      grDevices::cairo_pdf(path, width = w, height = h, pointsize = 12,
+                           family = font, bg = "white")
+    } else {
+      font <- "Times"
+      grDevices::pdf(path, width = w, height = h, pointsize = 12,
+                     family = font, bg = "white", useDingbats = FALSE)
+      warning("Cairo unavailable; PDF uses standard Times font.")
+    }
+  } else stop("Unknown figure format")
+  device <- grDevices::dev.cur()
+  on.exit(grDevices::dev.off(device), add = TRUE)
+  draw_pcoa(scope_names, font)
+  invisible(path)
+}
+
+# If graphics fail, retain the already-written supplementary workbook and CSVs.
+# Do not falsely report a successful complete analysis.
+plot_sets <- list(Fig_S4_PCoA_aggregate_comparisons = names(scopes))
+if (SAVE_INDIVIDUAL_PCOA) for (sc in names(scopes))
+  plot_sets[[paste0("PCoA_", sc)]] <- sc
+for (stem in names(plot_sets)) {
+  for (fmt in c("png", "pdf")) {
+    path <- file.path(FIG_DIR, paste0(stem, ".", fmt))
+    if (file.exists(path)) unlink(path)
+    save_pcoa_device(path, plot_sets[[stem]], fmt)
+    stopifnot(file.exists(path), file.info(path)$size > 0)
+  }
+  log_msg("Saved PCoA: ", stem)
+}
+writeLines(c(
+  "Table S7. Pairwise differential abundance of individual metagenome-assembled genomes (MAGs) among aggregate-size fractions at the anaerobic and aerobic sampling times. DESeq2 Wald contrasts were fitted using a common parent-blocked model within each sampling group (Anaerobic Top, Anaerobic Bottom, Aerobic Combined). Positive log2 fold changes indicate higher normalized MAG read abundance in the numerator fraction. Approximate 95% Wald confidence intervals are unadjusted. Benjamini-Hochberg adjusted p-values are provided within individual contrasts and across all six contrasts within each sampling group. Only finite Wald p-values from tested MAGs are interpreted; eligible missing p-values were assigned 1 for the all-six adjustment. The table includes all MAGs, including those excluded by the prefilter. The mean normalized read count refers to all samples within the sampling group.",
+  "Supplementary table. MAG-level aggregate-size associations summarized by genus. Each cell n/N reports the number of MAGs supported as having higher DESeq2-normalized abundance in the specified fraction than in all three others, divided by all detected MAGs of that genus in the sampling group. Counts were not pooled across parent samples. Parent-blocked Wald contrasts were combined using a directional intersection-union test; all eligible MAG-by-candidate hypotheses were adjusted together within each sampling group. The genus summaries are descriptive counts of individual MAGs, not genus-level differential abundance tests.",
+  "Fig. S4. Bray-Curtis principal coordinates analysis of sample-relative mapped-read profiles for all MAGs at (A) anaerobic Top (4.5 m), (B) anaerobic Bottom (0.5 m) and (C) aerobic Top + Bottom (n = 3, 3 and 6 parent samples, respectively; four fractions per parent). Colors represent aggregate-size fractions; circles and triangles represent Top and Bottom, respectively. Each panel was ordinated independently. R2 denotes the proportion of total distance-based sums of squares attributed to aggregate-size fraction after adjustment for parent sample; displayed p-values are unadjusted omnibus permutation p-values. Permutations were restricted within parent samples. Axis percentages use positive eigenvalue inertia. The full statistical results, including multiplicity-adjusted p-values and partial R2, are provided in the supplementary workbook."
+), file.path(OUT_DIR, "Figure_and_table_captions.txt"), useBytes = TRUE)
+
+writeLines(paste("Completed successfully", Sys.time()), file.path(OUT_DIR, "ANALYSIS_COMPLETE.txt"))
+log_msg("Finished. Outputs: ", OUT_DIR)
+invisible(OUT_DIR)
+}
+run_aggregate_size_analysis(DATA_DIR, RESULTS_DIR, TABLE_EXPORT_FORMAT)
+})
